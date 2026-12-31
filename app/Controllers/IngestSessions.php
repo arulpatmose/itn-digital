@@ -60,6 +60,7 @@ class IngestSessions extends BaseController
             'session'          => $session,
             'chips'            => $this->chipModel->getBySession($id),
             'progress'         => $this->itemModel->getSessionProgress($id),
+            'librarians'       => $this->participantModel->getLibrarians(),
         ]);
     }
 
@@ -115,9 +116,15 @@ class IngestSessions extends BaseController
             return $this->response->setStatusCode(422)->setJSON(['status' => 'error', 'message' => 'Session not found or already closed.']);
         }
 
-        $chipIds = array_filter(array_map('intval', (array) $this->request->getPost('chip_ids')));
+        $chipIds = array_values(array_unique(array_filter(array_map('intval', (array) $this->request->getPost('chip_ids')))));
         if (empty($chipIds)) {
             return $this->response->setStatusCode(422)->setJSON(['status' => 'error', 'message' => 'No chips selected.']);
+        }
+
+        // Server-side movement rules: a chip may only be active in one open session.
+        $errors = $this->txService->validateIngest($chipIds, $id);
+        if (!empty($errors)) {
+            return $this->response->setStatusCode(422)->setJSON(['status' => 'error', 'message' => implode(' ', $errors)]);
         }
 
         $remarks = trim($this->request->getPost('remarks') ?? '');
@@ -131,6 +138,83 @@ class IngestSessions extends BaseController
             'status'   => 'success',
             'message'  => count($chipIds) . ' chip(s) ingested.',
             'warnings' => $result['warnings'],
+        ]);
+    }
+
+    /**
+     * Hand out selected chips from an open session without closing it (AJAX).
+     *
+     * Only chips that are still active in this session can be handed out. The
+     * remaining chips stay active, and the session plus copy history is preserved
+     * for the chips that leave.
+     */
+    public function handOut(int $id)
+    {
+        if (!$this->request->isAJAX()) {
+            return $this->response->setStatusCode(400)->setJSON(['status' => 'error', 'message' => 'Invalid request.']);
+        }
+        if (!auth()->user()->can('transactions.handover')) {
+            return $this->response->setStatusCode(403)->setJSON(['status' => 'error', 'message' => 'Permission denied.']);
+        }
+
+        $session = $this->sessionModel->find($id);
+        if (!$session || $session['status'] !== 'open') {
+            return $this->response->setStatusCode(422)->setJSON(['status' => 'error', 'message' => 'Session not found or not open.']);
+        }
+
+        $chipIds = array_values(array_unique(array_filter(array_map('intval', (array) $this->request->getPost('chip_ids')))));
+        if (empty($chipIds)) {
+            return $this->response->setStatusCode(422)->setJSON(['status' => 'error', 'message' => 'No chips selected.']);
+        }
+
+        // Every selected chip must still be active in this session.
+        $states = $this->txService->currentStates($chipIds);
+        $errors = [];
+        foreach ($chipIds as $chipId) {
+            $state = $states[(int) $chipId] ?? null;
+            if (!$state) {
+                $errors[] = "Chip ID {$chipId} does not exist.";
+                continue;
+            }
+            if ((int) ($state['active_session_id'] ?? 0) !== $id) {
+                $errors[] = "Chip {$state['chip_code']} is no longer active in this session.";
+            }
+        }
+        if (!empty($errors)) {
+            return $this->response->setStatusCode(422)->setJSON(['status' => 'error', 'message' => implode(' ', $errors)]);
+        }
+
+        $destination = $this->request->getPost('destination') === 'source' ? 'source' : 'library';
+        $remarks     = trim($this->request->getPost('remarks') ?? '');
+        $handledBy   = auth()->id();
+
+        if ($destination === 'source') {
+            $validated = $this->txService->validateReturnToSource($chipIds);
+            if (!empty($validated['errors'])) {
+                return $this->response->setStatusCode(422)->setJSON(['status' => 'error', 'message' => implode(' ', $validated['errors'])]);
+            }
+
+            $groups = [];
+            foreach ($validated['groups'] as $group) {
+                $groups[] = ['producer_id' => $group['producer_id'], 'chip_ids' => $group['chip_ids']];
+            }
+            $result = $this->txService->returnToSource($groups, $handledBy, $remarks);
+        } else {
+            $toLibrarianId = (int) $this->request->getPost('to_librarian_id') ?: null;
+            $errors        = $this->txService->validateHandoverToLibrary($chipIds, $toLibrarianId);
+            if (!empty($errors)) {
+                return $this->response->setStatusCode(422)->setJSON(['status' => 'error', 'message' => implode(' ', $errors)]);
+            }
+            $result = $this->txService->handover($chipIds, $handledBy, $toLibrarianId, $remarks);
+        }
+
+        if (!$result['success']) {
+            return $this->response->setStatusCode(500)->setJSON(['status' => 'error', 'message' => implode(' ', $result['warnings'])]);
+        }
+
+        return $this->response->setJSON([
+            'status'  => 'success',
+            'message' => count($chipIds) . ' chip(s) handed out. The session stays open for the remaining chips.',
         ]);
     }
 

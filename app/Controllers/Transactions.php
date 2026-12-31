@@ -81,7 +81,7 @@ class Transactions extends BaseController
         ]);
     }
 
-    // ── HANDOVER ─────────────────────────────────────────────────────────────
+    // ── HANDOVER / RETURN ────────────────────────────────────────────────────
 
     public function handover()
     {
@@ -95,7 +95,7 @@ class Transactions extends BaseController
 
         return view('backend/transactions/handover', [
             'pageTitle'       => 'Hand Over Chips',
-            'pageDescription' => 'Return chips to the library — this closes the chip cycle.',
+            'pageDescription' => 'Return chips to the library, or back to the producer they came from.',
             'librarians'       => $this->participantModel->getLibrarians(),
         ]);
     }
@@ -126,87 +126,156 @@ class Transactions extends BaseController
 
     // ── Shared process logic ──────────────────────────────────────────────────
 
-    protected function processTransaction(string $type): \CodeIgniter\HTTP\RedirectResponse
+    /**
+     * Validate the submitted batch, show a review screen, then record on confirmation.
+     *
+     * Validation always runs on the server, both before the review screen and again
+     * when the confirmed submission arrives.
+     */
+    protected function processTransaction(string $type): \CodeIgniter\HTTP\ResponseInterface|string
     {
-        $chipIds   = array_filter(array_map('intval', (array) $this->request->getPost('chip_ids')));
+        $chipIds   = array_values(array_unique(array_filter(array_map('intval', (array) $this->request->getPost('chip_ids')))));
         $remarks   = trim($this->request->getPost('remarks') ?? '');
         $handledBy = auth()->id();
+        $confirmed = (bool) $this->request->getPost('confirmed');
 
         if (empty($chipIds)) {
             return redirect()->back()->withInput()->with('error', 'Please select at least one chip.');
         }
 
-        $currentParticipant = $this->participantModel->getByUserId(auth()->id());
+        $errors = [];
+        $review = null;
 
-        $ingestSessionId = null;
         switch ($type) {
             case 'receive':
                 $fromId = (int) $this->request->getPost('from_participant_id') ?: null;
-                if (!$fromId) {
-                    return redirect()->back()->withInput()->with('error', 'Please select the producer handing over the chips.');
+                $errors = $this->txService->validateReceive($chipIds, $fromId);
+                if (empty($errors)) {
+                    $review = $this->buildReview($type, $chipIds, [
+                        'from'        => $this->participantName($fromId),
+                        'destination' => 'ITN Digital',
+                    ]);
                 }
-                $result = $this->txService->receive($chipIds, $fromId, $handledBy, $remarks);
                 break;
 
             case 'transfer':
-                $inLibrary = $this->chipModel->getChipsHeldByLibrarian($chipIds);
-                if (!empty($inLibrary)) {
-                    $list = implode(', ', array_map(fn($c) => "{$c['chip_code']} (held by {$c['holder_name']})", $inLibrary));
-                    return redirect()->back()->withInput()->with('error', "Cannot transfer — these chips are in the library. Please receive them first: {$list}.");
-                }
-                $blocked = $this->chipModel->getChipsInOpenSessions($chipIds);
-                if (!empty($blocked)) {
-                    $list = implode(', ', array_map(fn($c) => "{$c['chip_code']} (in \"{$c['session_title']}\")", $blocked));
-                    return redirect()->back()->withInput()->with('error', "Cannot transfer — these chips are in an open ingest session: {$list}.");
-                }
                 $fromId = (int) $this->request->getPost('from_participant_id') ?: null;
-                $toId   = (int) $this->request->getPost('to_participant_id');
-                if (!$fromId || !$toId) {
-                    return redirect()->back()->withInput()->with('error', 'Both From and To producers are required.');
+                $toId   = (int) $this->request->getPost('to_participant_id') ?: null;
+                $errors = $this->txService->validateTransfer($chipIds, $fromId, $toId);
+                if (empty($errors)) {
+                    $review = $this->buildReview($type, $chipIds, [
+                        'from'        => $this->participantName($fromId),
+                        'destination' => $this->participantName($toId),
+                    ]);
                 }
-                if ($fromId === $toId) {
-                    return redirect()->back()->withInput()->with('error', 'From and To producers must be different.');
-                }
-                $result = $this->txService->transfer($chipIds, $fromId, $toId, $handledBy, $remarks);
                 break;
 
             case 'handover':
-                $toLibrarianId = (int) $this->request->getPost('to_librarian_id') ?: null;
-                if (!$toLibrarianId) {
-                    return redirect()->back()->withInput()->with('error', 'Please select which librarian is receiving the chips.');
+                $destination = $this->request->getPost('handover_destination') === 'source' ? 'source' : 'library';
+
+                if ($destination === 'source') {
+                    $result = $this->txService->validateReturnToSource($chipIds);
+                    $errors = $result['errors'];
+                    if (empty($errors)) {
+                        $review = $this->buildReturnReview($chipIds, $result['groups']);
+                    }
+                } else {
+                    $toLibrarianId = (int) $this->request->getPost('to_librarian_id') ?: null;
+                    $errors        = $this->txService->validateHandoverToLibrary($chipIds, $toLibrarianId);
+                    if (empty($errors)) {
+                        $review = $this->buildReview($type, $chipIds, [
+                            'from'        => 'ITN Digital',
+                            'destination' => 'Library — received by ' . $this->participantName($toLibrarianId),
+                        ]);
+                    }
                 }
-                $inLibrary = $this->chipModel->getChipsHeldByLibrarian($chipIds);
-                if (!empty($inLibrary)) {
-                    $list = implode(', ', array_map(fn($c) => "{$c['chip_code']}", $inLibrary));
-                    return redirect()->back()->withInput()->with('error', "Cannot hand over — these chips are already in the library: {$list}.");
-                }
-                $blocked = $this->chipModel->getChipsInOpenSessions($chipIds);
-                if (!empty($blocked)) {
-                    $list = implode(', ', array_map(fn($c) => "{$c['chip_code']} (in \"{$c['session_title']}\")", $blocked));
-                    return redirect()->back()->withInput()->with('error', "Cannot hand over — these chips are in an open ingest session: {$list}.");
-                }
-                $result = $this->txService->handover($chipIds, $handledBy, $toLibrarianId, $remarks);
                 break;
 
             case 'ingest':
                 $sessionTitle = trim($this->request->getPost('session_title') ?? '');
+                $location     = trim($this->request->getPost('ingest_location') ?? '');
+
                 if (!$sessionTitle) {
-                    return redirect()->back()->withInput()->with('error', 'A session title is required for ingest.');
+                    $errors[] = 'A session title is required for ingest.';
                 }
-                $location = trim($this->request->getPost('ingest_location') ?? '');
                 if (!$location) {
-                    return redirect()->back()->withInput()->with('error', 'Ingest path is required.');
+                    $errors[] = 'Ingest path is required.';
                 }
-                $ingestSessionId = $this->sessionService->create($sessionTitle, $handledBy, $location, $remarks ?: null);
-                $result          = $this->txService->ingest($chipIds, null, $handledBy, $ingestSessionId, null);
+                if (empty($errors)) {
+                    $errors = $this->txService->validateIngest($chipIds, null);
+                }
+                if (empty($errors)) {
+                    $review = $this->buildReview($type, $chipIds, [
+                        'from'        => 'ITN Digital',
+                        'destination' => "New ingest session — {$sessionTitle}",
+                    ]);
+                }
                 break;
 
             default:
                 return redirect()->back()->with('error', 'Unknown transaction type.');
         }
 
-        if (!$result['success']) {
-            return redirect()->back()->withInput()->with('error', implode(' ', $result['warnings']));
+        if (!empty($errors)) {
+            return redirect()->back()->withInput()->with('error', implode(' ', $errors));
+        }
+
+        // Show the review screen until the staff member confirms.
+        if (!$confirmed) {
+            return view('backend/transactions/review', [
+                'pageTitle'       => 'Review ' . ucfirst($type),
+                'pageDescription' => 'Check the details below before recording this batch.',
+                'type'            => $type,
+                'review'          => $review,
+                'remarks'         => $remarks,
+                'formAction'      => base_url('transactions/' . $type),
+                'hidden'          => $this->reviewHiddenFields($type),
+            ]);
+        }
+
+        // ── Record ────────────────────────────────────────────────────────────
+        $ingestSessionId = null;
+        $result          = null;
+
+        switch ($type) {
+            case 'receive':
+                $fromId = (int) $this->request->getPost('from_participant_id') ?: null;
+                $result = $this->txService->receive($chipIds, $fromId, $handledBy, $remarks);
+                break;
+
+            case 'transfer':
+                $fromId = (int) $this->request->getPost('from_participant_id') ?: null;
+                $toId   = (int) $this->request->getPost('to_participant_id') ?: null;
+                $result = $this->txService->transfer($chipIds, $fromId, $toId, $handledBy, $remarks);
+                break;
+
+            case 'handover':
+                $destination = $this->request->getPost('handover_destination') === 'source' ? 'source' : 'library';
+
+                if ($destination === 'source') {
+                    $validated = $this->txService->validateReturnToSource($chipIds);
+                    $groups    = [];
+                    foreach ($validated['groups'] as $group) {
+                        $groups[] = ['producer_id' => $group['producer_id'], 'chip_ids' => $group['chip_ids']];
+                    }
+                    $result = $this->txService->returnToSource($groups, $handledBy, $remarks);
+                } else {
+                    $toLibrarianId = (int) $this->request->getPost('to_librarian_id') ?: null;
+                    $result        = $this->txService->handover($chipIds, $handledBy, $toLibrarianId, $remarks);
+                }
+                break;
+
+            case 'ingest':
+                $sessionTitle = trim($this->request->getPost('session_title') ?? '');
+                $location     = trim($this->request->getPost('ingest_location') ?? '');
+                $ingestSessionId = $this->sessionService->create($sessionTitle, $handledBy, $location, $remarks ?: null);
+                $result          = $this->txService->ingest($chipIds, null, $handledBy, $ingestSessionId, null);
+                break;
+        }
+
+        if (!$result || !$result['success']) {
+            $warnings = $result['warnings'] ?? ['The transaction could not be recorded.'];
+            return redirect()->back()->withInput()->with('error', implode(' ', $warnings));
         }
 
         $msg = ucfirst($type) . ' recorded for ' . count($chipIds) . ' chip(s).';
@@ -225,5 +294,110 @@ class Transactions extends BaseController
         }
 
         return redirect()->to('/transactions')->with('success', $msg);
+    }
+
+    // ── Review helpers ────────────────────────────────────────────────────────
+
+    protected function participantName(?int $id): string
+    {
+        if (!$id) return '—';
+        $participant = $this->participantModel->find($id);
+        return $participant['name'] ?? "Participant #{$id}";
+    }
+
+    /**
+     * Build a plain-language review summary for a batch.
+     */
+    protected function buildReview(string $type, array $chipIds, array $route): array
+    {
+        $states = $this->txService->currentStates($chipIds);
+        $rows   = [];
+
+        foreach ($chipIds as $chipId) {
+            $state = $states[(int) $chipId] ?? null;
+            if (!$state) continue;
+
+            $rows[] = [
+                'chip_code'     => $state['chip_code'],
+                'chip_type'     => $state['chip_type'],
+                'current_state' => $this->txService->describeState($state),
+                'destination'   => $route['destination'],
+            ];
+        }
+
+        return [
+            'title'       => ucfirst($type) . ' ' . count($rows) . ' chip(s)',
+            'from'        => $route['from'],
+            'destination' => $route['destination'],
+            'rows'        => $rows,
+            'groups'      => [],
+        ];
+    }
+
+    /**
+     * Review summary for a return-to-source batch, grouped by destination producer.
+     */
+    protected function buildReturnReview(array $chipIds, array $groups): array
+    {
+        $states = $this->txService->currentStates($chipIds);
+        $rows   = [];
+
+        foreach ($groups as $group) {
+            foreach ($group['chip_ids'] as $chipId) {
+                $state = $states[(int) $chipId] ?? null;
+                if (!$state) continue;
+
+                $rows[] = [
+                    'chip_code'     => $state['chip_code'],
+                    'chip_type'     => $state['chip_type'],
+                    'current_state' => $this->txService->describeState($state),
+                    'destination'   => $group['producer_name'],
+                ];
+            }
+        }
+
+        $destinations = array_map(fn($g) => $g['producer_name'], $groups);
+
+        return [
+            'title'       => 'Return ' . count($rows) . ' chip(s) to source producer(s)',
+            'from'        => 'ITN Digital',
+            'destination' => implode(', ', $destinations),
+            'rows'        => $rows,
+            'groups'      => $groups,
+        ];
+    }
+
+    /**
+     * Hidden fields carried from the form through the review screen.
+     */
+    protected function reviewHiddenFields(string $type): array
+    {
+        $hidden = [
+            'chip_ids' => array_values(array_filter(array_map('intval', (array) $this->request->getPost('chip_ids')))),
+            'remarks'  => trim($this->request->getPost('remarks') ?? ''),
+        ];
+
+        switch ($type) {
+            case 'receive':
+                $hidden['from_participant_id'] = (int) $this->request->getPost('from_participant_id');
+                break;
+
+            case 'transfer':
+                $hidden['from_participant_id'] = (int) $this->request->getPost('from_participant_id');
+                $hidden['to_participant_id']   = (int) $this->request->getPost('to_participant_id');
+                break;
+
+            case 'handover':
+                $hidden['handover_destination'] = $this->request->getPost('handover_destination') === 'source' ? 'source' : 'library';
+                $hidden['to_librarian_id']      = (int) $this->request->getPost('to_librarian_id');
+                break;
+
+            case 'ingest':
+                $hidden['session_title']   = trim($this->request->getPost('session_title') ?? '');
+                $hidden['ingest_location'] = trim($this->request->getPost('ingest_location') ?? '');
+                break;
+        }
+
+        return $hidden;
     }
 }

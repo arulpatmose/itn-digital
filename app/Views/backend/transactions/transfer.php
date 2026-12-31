@@ -28,8 +28,8 @@
                                     <select class="form-select select2-chips" id="chip_ids" name="chip_ids[]" multiple required>
                                     </select>
                                     <div class="form-text">
-                                        Search by chip code. <span class="text-muted">Chips currently in the library or in an active ingest session are excluded.</span>
-                                        <div class="alert alert-warning py-1 px-2 mb-0 mt-2 small"><i class="fa fa-triangle-exclamation me-1"></i>Can't find a chip? Close any open ingest sessions first, or hand it over from the library if it has already been returned.</div>
+                                        Search by chip code. <span class="text-muted">Only chips currently held by a producer are shown. Chips in an open ingest session can be transferred — the session and copy history are kept.</span>
+                                        <div class="alert alert-warning py-1 px-2 mb-0 mt-2 small"><i class="fa fa-triangle-exclamation me-1"></i>Can't find a chip? It may be in the library or at ITN Digital. Receive it first, or hand it over from the library if it has already been returned.</div>
                                     </div>
                                 </div>
 
@@ -108,8 +108,7 @@
                 data: function(params) {
                     return {
                         q: params.term,
-                        exclude_open_session: 1,
-                        exclude_location: 'library',
+                        exclude_locations: 'library,digital_unit,ingest',
                     };
                 },
                 processResults: function(data) {

@@ -4,6 +4,7 @@ namespace App\Services;
 
 use App\Models\ChipModel;
 use App\Models\ChipTransactionModel;
+use App\Models\ParticipantModel;
 use App\Models\TransactionItemModel;
 
 class TransactionService
@@ -11,12 +12,14 @@ class TransactionService
     protected ChipModel            $chipModel;
     protected ChipTransactionModel $txModel;
     protected TransactionItemModel $itemModel;
+    protected ParticipantModel     $participantModel;
 
     public function __construct()
     {
-        $this->chipModel = new ChipModel();
-        $this->txModel   = new ChipTransactionModel();
-        $this->itemModel = new TransactionItemModel();
+        $this->chipModel        = new ChipModel();
+        $this->txModel          = new ChipTransactionModel();
+        $this->itemModel        = new TransactionItemModel();
+        $this->participantModel = new ParticipantModel();
     }
 
     /**
@@ -36,8 +39,6 @@ class TransactionService
         if (empty($chipIds)) {
             return ['success' => false, 'transaction_id' => null, 'warnings' => ['No chips selected.']];
         }
-
-        $warnings = $this->buildWarnings($chipIds, $sessionId);
 
         $db = \Config\Database::connect();
         $db->transStart();
@@ -65,11 +66,298 @@ class TransactionService
             return ['success' => false, 'transaction_id' => null, 'warnings' => ['Database error — transaction rolled back.']];
         }
 
-        log_activity("transaction.{$type}", 'chip_transaction', $txId,
-            strtolower($type) . ' — ' . count($chipIds) . ' chip(s)');
+        log_activity(
+            "transaction.{$type}",
+            'chip_transaction',
+            $txId,
+            strtolower($type) . ' — ' . count($chipIds) . ' chip(s)'
+        );
 
-        return ['success' => true, 'transaction_id' => $txId, 'warnings' => $warnings];
+        return ['success' => true, 'transaction_id' => $txId, 'warnings' => []];
     }
+
+    // ── Movement rules ───────────────────────────────────────────────────────
+
+    /**
+     * Current state for the submitted chips, keyed by chip id.
+     */
+    public function currentStates(array $chipIds): array
+    {
+        return $this->chipModel->getCurrentStates($chipIds);
+    }
+
+    /**
+     * Plain staff-facing label for a chip's current holder/location.
+     */
+    public function describeState(array $state): string
+    {
+        $location = $state['to_location'] ?? null;
+
+        if ($location === null) {
+            return 'Unassigned';
+        }
+
+        return match ($location) {
+            'digital_unit' => 'ITN Digital',
+            'library'      => 'Library',
+            'ingest'       => !empty($state['active_session_title'])
+                ? 'In open session: ' . $state['active_session_title']
+                : 'At Ingest',
+            'producer'     => !empty($state['holder_name'])
+                ? 'Producer: ' . $state['holder_name']
+                : 'Producer (unassigned)',
+            default        => 'Unassigned',
+        };
+    }
+
+    /**
+     * Validate that every submitted chip id exists.
+     *
+     * @return array{errors: array, states: array}
+     */
+    protected function loadStates(array $chipIds): array
+    {
+        $states = $this->currentStates($chipIds);
+        $errors = [];
+
+        foreach ($chipIds as $chipId) {
+            if (!isset($states[(int) $chipId])) {
+                $errors[] = "Chip ID {$chipId} does not exist.";
+            }
+        }
+
+        return ['errors' => $errors, 'states' => $states];
+    }
+
+    /**
+     * Validate a participant id against the expected role.
+     */
+    protected function participantError(?int $id, string $expectedType, string $label): ?string
+    {
+        if (!$id) {
+            return "Please select the {$label}.";
+        }
+
+        $participant = $this->participantModel->find($id);
+        if (!$participant) {
+            return "The selected {$label} could not be found.";
+        }
+        if (($participant['type'] ?? null) !== $expectedType) {
+            return "The selected {$label} is not a valid {$expectedType}.";
+        }
+        if (isset($participant['is_active']) && (int) $participant['is_active'] !== 1) {
+            return "The selected {$label} is inactive.";
+        }
+
+        return null;
+    }
+
+    /**
+     * RECEIVE — chips arriving at ITN Digital from a producer.
+     *
+     * A chip can only be received when it is not already at ITN Digital and is not
+     * sitting in an open ingest session.
+     */
+    public function validateReceive(array $chipIds, ?int $fromParticipantId): array
+    {
+        $errors = [];
+
+        if ($error = $this->participantError($fromParticipantId, 'producer', 'source producer')) {
+            $errors[] = $error;
+        }
+
+        $loaded = $this->loadStates($chipIds);
+        $errors = array_merge($errors, $loaded['errors']);
+
+        foreach ($loaded['states'] as $state) {
+            $location = $state['to_location'] ?? null;
+
+            if (!empty($state['active_session_id'])) {
+                $errors[] = "Chip {$state['chip_code']} is still active in open session \"{$state['active_session_title']}\". Hand it out or close the session first.";
+                continue;
+            }
+
+            if (in_array($location, ['digital_unit', 'ingest'], true)) {
+                $errors[] = "Chip {$state['chip_code']} is already at ITN Digital.";
+            }
+        }
+
+        return $errors;
+    }
+
+    /**
+     * TRANSFER — chips moving between two producers.
+     *
+     * Each chip must currently be held by the selected source producer. Chips that
+     * are active in an open ingest session are allowed to leave the session; the
+     * session and its copy history are preserved.
+     */
+    public function validateTransfer(array $chipIds, ?int $fromParticipantId, ?int $toParticipantId): array
+    {
+        $errors = [];
+
+        if ($error = $this->participantError($fromParticipantId, 'producer', 'source producer')) {
+            $errors[] = $error;
+        }
+        if ($error = $this->participantError($toParticipantId, 'producer', 'destination producer')) {
+            $errors[] = $error;
+        }
+        if ($fromParticipantId && $toParticipantId && $fromParticipantId === $toParticipantId) {
+            $errors[] = 'The source and destination producers must be different.';
+        }
+
+        $loaded = $this->loadStates($chipIds);
+        $errors = array_merge($errors, $loaded['errors']);
+
+        foreach ($loaded['states'] as $state) {
+            $location = $state['to_location'] ?? null;
+
+            if ($location === 'library') {
+                $errors[] = "Chip {$state['chip_code']} is in the library. Receive it before transferring.";
+                continue;
+            }
+
+            if ($location !== 'producer') {
+                $errors[] = "Chip {$state['chip_code']} is currently at " . $this->describeState($state) . " and is not held by a producer.";
+                continue;
+            }
+
+            if ($fromParticipantId && (int) ($state['holder_id'] ?? 0) !== (int) $fromParticipantId) {
+                $holder = $state['holder_name'] ?: 'another producer';
+                $errors[] = "Chip {$state['chip_code']} is held by {$holder}, not by the selected source producer.";
+            }
+        }
+
+        return $errors;
+    }
+
+    /**
+     * HANDOVER to the library — chips leaving ITN Digital.
+     *
+     * Chips active in an open ingest session are allowed to leave the session; the
+     * session and its copy history are preserved.
+     */
+    public function validateHandoverToLibrary(array $chipIds, ?int $toLibrarianId): array
+    {
+        $errors = [];
+
+        if ($error = $this->participantError($toLibrarianId, 'librarian', 'receiving librarian')) {
+            $errors[] = $error;
+        }
+
+        $loaded = $this->loadStates($chipIds);
+        $errors = array_merge($errors, $loaded['errors']);
+
+        foreach ($loaded['states'] as $state) {
+            $location = $state['to_location'] ?? null;
+
+            if ($location === 'library') {
+                $errors[] = "Chip {$state['chip_code']} is already in the library.";
+                continue;
+            }
+
+            if ($location === 'producer') {
+                $errors[] = "Chip {$state['chip_code']} is held by " . $this->describeState($state) . " and is not at ITN Digital.";
+                continue;
+            }
+
+            if ($location === null) {
+                $errors[] = "Chip {$state['chip_code']} has no recorded location yet. Receive it first.";
+            }
+        }
+
+        return $errors;
+    }
+
+    /**
+     * RETURN to the producer recorded as the chip's source when it was received.
+     *
+     * A batch may contain chips from several source producers. Each chip is returned
+     * to its own source producer — the caller groups the batch by destination so no
+     * chip is ever recorded against the wrong producer.
+     *
+     * @return array{errors: array, groups: array<int, array{producer_id: int, producer_name: string, chip_ids: array, chip_codes: array}>}
+     */
+    public function validateReturnToSource(array $chipIds): array
+    {
+        $errors = [];
+        $groups = [];
+
+        $loaded = $this->loadStates($chipIds);
+        $errors = array_merge($errors, $loaded['errors']);
+
+        foreach ($loaded['states'] as $state) {
+            $location = $state['to_location'] ?? null;
+
+            if ($location === 'library') {
+                $errors[] = "Chip {$state['chip_code']} is already in the library.";
+                continue;
+            }
+
+            if ($location === 'producer') {
+                $errors[] = "Chip {$state['chip_code']} is already held by " . $this->describeState($state) . ".";
+                continue;
+            }
+
+            if ($location === null) {
+                $errors[] = "Chip {$state['chip_code']} has no recorded location yet. Receive it first.";
+                continue;
+            }
+
+            $sourceId   = (int) ($state['source_producer_id'] ?? 0);
+            $sourceName = $state['source_producer_name'] ?? null;
+
+            if (!$sourceId) {
+                $errors[] = "Chip {$state['chip_code']} has no source producer recorded on a RECEIVE transaction, so it cannot be returned to its source. Hand it over to the library instead.";
+                continue;
+            }
+
+            if (!isset($groups[$sourceId])) {
+                $groups[$sourceId] = [
+                    'producer_id'   => $sourceId,
+                    'producer_name' => $sourceName ?: "Producer #{$sourceId}",
+                    'chip_ids'      => [],
+                    'chip_codes'    => [],
+                ];
+            }
+
+            $groups[$sourceId]['chip_ids'][]   = (int) $state['id'];
+            $groups[$sourceId]['chip_codes'][] = $state['chip_code'];
+        }
+
+        return ['errors' => $errors, 'groups' => array_values($groups)];
+    }
+
+    /**
+     * INGEST — chips being added to an ingest/copy session.
+     *
+     * A chip may only belong to one open session at a time. Membership is per chip,
+     * so chips handed out of an open session are free to be ingested again.
+     */
+    public function validateIngest(array $chipIds, ?int $sessionId): array
+    {
+        $errors = [];
+
+        $loaded = $this->loadStates($chipIds);
+        $errors = array_merge($errors, $loaded['errors']);
+
+        foreach ($loaded['states'] as $state) {
+            $activeId = (int) ($state['active_session_id'] ?? 0);
+
+            if ($activeId && $activeId !== (int) $sessionId) {
+                $errors[] = "Chip {$state['chip_code']} is already active in open session \"{$state['active_session_title']}\".";
+                continue;
+            }
+
+            if ($activeId && $activeId === (int) $sessionId) {
+                $errors[] = "Chip {$state['chip_code']} is already active in this session.";
+            }
+        }
+
+        return $errors;
+    }
+
+    // ── Recording ────────────────────────────────────────────────────────────
 
     /** Chips arriving at ITN Digital digital_unit from a producer (optional). */
     public function receive(array $chipIds, ?int $fromParticipantId, int $handledBy, ?string $remarks = null): array
@@ -89,25 +377,48 @@ class TransactionService
         return $this->createTransaction('HANDOVER', null, $toParticipantId, $chipIds, $handledBy, null, $remarks, 'library');
     }
 
+    /**
+     * Return chips to the producer recorded as each chip's source.
+     *
+     * The batch is grouped by source producer and one RETURN transaction is recorded
+     * per destination, so a mixed batch never records an incorrect destination.
+     *
+     * @param array<int, array{producer_id: int, chip_ids: array}> $groups
+     * @return array{success: bool, transaction_ids: array, warnings: array}
+     */
+    public function returnToSource(array $groups, int $handledBy, ?string $remarks = null): array
+    {
+        $transactionIds = [];
+        $warnings       = [];
+
+        foreach ($groups as $group) {
+            $producerId = (int) ($group['producer_id'] ?? 0);
+            $chipIds    = array_values(array_filter(array_map('intval', (array) ($group['chip_ids'] ?? []))));
+
+            if (!$producerId || empty($chipIds)) {
+                continue;
+            }
+
+            $result = $this->createTransaction('RETURN', null, $producerId, $chipIds, $handledBy, null, $remarks, 'producer');
+
+            if (!$result['success']) {
+                $warnings = array_merge($warnings, $result['warnings']);
+                return ['success' => false, 'transaction_ids' => $transactionIds, 'warnings' => $warnings];
+            }
+
+            $transactionIds[] = $result['transaction_id'];
+        }
+
+        if (empty($transactionIds)) {
+            return ['success' => false, 'transaction_ids' => [], 'warnings' => ['No chips were returned.']];
+        }
+
+        return ['success' => true, 'transaction_ids' => $transactionIds, 'warnings' => $warnings];
+    }
+
     /** Chips being ingested into a session at ITN Digital. */
     public function ingest(array $chipIds, ?int $fromParticipantId, int $handledBy, int $sessionId, ?string $remarks = null): array
     {
         return $this->createTransaction('INGEST', $fromParticipantId, null, $chipIds, $handledBy, $sessionId, $remarks, 'ingest');
-    }
-
-    /**
-     * Check each chip for active session conflicts.
-     */
-    protected function buildWarnings(array $chipIds, ?int $newSessionId): array
-    {
-        $warnings = [];
-        foreach ($chipIds as $chipId) {
-            $active = $this->chipModel->getActiveSession((int) $chipId);
-            if ($active && $active['id'] !== $newSessionId) {
-                $chip = $this->chipModel->find((int) $chipId);
-                $warnings[] = "Chip {$chip['chip_code']} is already active in open session \"{$active['title']}\".";
-            }
-        }
-        return $warnings;
     }
 }

@@ -53,6 +53,20 @@
                             <?php endif; ?>
                         </dd>
 
+                        <dt class="col-sm-4">Session</dt>
+                        <dd class="col-sm-8">
+                            <?php if (!empty($chip['active_session_id'])): ?>
+                                <a href="<?= base_url('ingest-sessions/view/' . $chip['active_session_id']) ?>"
+                                    class="badge bg-success">
+                                    Active in open session: <?= esc($chip['active_session_title']) ?>
+                                </a>
+                            <?php elseif (!empty($chip['ingest_session_title'])): ?>
+                                <span class="text-muted">Last session: <?= esc($chip['ingest_session_title']) ?></span>
+                            <?php else: ?>
+                                <span class="text-muted">Not in a session</span>
+                            <?php endif; ?>
+                        </dd>
+
                         <?php if (!empty($chip['notes'])): ?>
                             <dt class="col-sm-4">Notes</dt>
                             <dd class="col-sm-8 text-muted"><?= esc($chip['notes']) ?></dd>

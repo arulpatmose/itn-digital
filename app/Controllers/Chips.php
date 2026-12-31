@@ -159,6 +159,19 @@ class Chips extends BaseController
         $excludeLocation    = $this->request->getGet('exclude_location') ?: null;
         $excludeSessionId   = ($v = $this->request->getGet('exclude_session_id')) ? (int) $v : null;
         $onlyLocation       = $this->request->getGet('only_location') ?: null;
-        return $this->response->setJSON($this->chipService->getSelect2Data($search, $excludeOpenSession, $excludeLocation, $excludeSessionId, $onlyLocation));
+
+        // Comma-separated list of locations to hide, e.g. exclude_locations=library,digital_unit
+        $excludeLocations = array_values(array_filter(
+            array_map('trim', explode(',', (string) $this->request->getGet('exclude_locations')))
+        ));
+
+        return $this->response->setJSON($this->chipService->getSelect2Data(
+            $search,
+            $excludeOpenSession,
+            $excludeLocation,
+            $excludeSessionId,
+            $onlyLocation,
+            $excludeLocations
+        ));
     }
 }

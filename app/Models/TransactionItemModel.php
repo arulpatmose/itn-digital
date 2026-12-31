@@ -34,21 +34,42 @@ class TransactionItemModel extends Model
         ]);
     }
 
+    /**
+     * Copy progress for a session.
+     *
+     * Only chips still active in the session count towards progress. Chips that were
+     * handed out / transferred while the session stayed open keep their copy status
+     * and history, but no longer hold the session open.
+     */
     public function getSessionProgress(int $sessionId): array
     {
         $row = $this->db->query("
             SELECT
-                COUNT(ti.id)                    AS total,
-                SUM(ti.copy_status = 'done')    AS done
+                COUNT(ti.id)                 AS total,
+                SUM(ti.copy_status = 'done') AS done,
+                SUM(CASE WHEN latest.max_tx_id = ct.id THEN 1 ELSE 0 END) AS active_total,
+                SUM(CASE WHEN latest.max_tx_id = ct.id AND ti.copy_status = 'done' THEN 1 ELSE 0 END) AS active_done
             FROM transaction_items ti
             JOIN chip_transactions ct ON ct.id = ti.transaction_id
+            LEFT JOIN (
+                SELECT ti2.chip_id, MAX(ct2.id) AS max_tx_id
+                FROM transaction_items ti2
+                JOIN chip_transactions ct2 ON ct2.id = ti2.transaction_id
+                GROUP BY ti2.chip_id
+            ) latest ON latest.chip_id = ti.chip_id
             WHERE ct.ingest_session_id = ?
               AND ct.transaction_type  = 'INGEST'
         ", [$sessionId])->getRowArray();
 
+        $total      = (int) ($row['total'] ?? 0);
+        $activeTotal = (int) ($row['active_total'] ?? 0);
+
         return [
-            'total' => (int) ($row['total'] ?? 0),
-            'done'  => (int) ($row['done']  ?? 0),
+            'total'        => $total,
+            'done'         => (int) ($row['done'] ?? 0),
+            'active_total' => $activeTotal,
+            'active_done'  => (int) ($row['active_done'] ?? 0),
+            'handed_out'   => max(0, $total - $activeTotal),
         ];
     }
 }

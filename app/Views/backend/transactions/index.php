@@ -24,6 +24,14 @@
                                 </a>
                             </div>
                         <?php endif; ?>
+                        <?php if (auth()->user()->can('transactions.ingest')): ?>
+                            <div class="col-6 col-md-3">
+                                <a href="<?= base_url('transactions/ingest') ?>" class="btn btn-primary w-100 py-3 d-flex align-items-center justify-content-center">
+                                    <i class="fa fa-layer-group fs-4 me-2"></i>
+                                    <span>Ingest</span>
+                                </a>
+                            </div>
+                        <?php endif; ?>
                         <?php if (auth()->user()->can('transactions.transfer')): ?>
                             <div class="col-6 col-md-3">
                                 <a href="<?= base_url('transactions/transfer') ?>" class="btn btn-info w-100 py-3 d-flex align-items-center justify-content-center">
@@ -37,14 +45,6 @@
                                 <a href="<?= base_url('transactions/handover') ?>" class="btn btn-warning w-100 py-3 d-flex align-items-center justify-content-center">
                                     <i class="fa fa-hand-holding fs-4 me-2"></i>
                                     <span>Handover</span>
-                                </a>
-                            </div>
-                        <?php endif; ?>
-                        <?php if (auth()->user()->can('transactions.ingest')): ?>
-                            <div class="col-6 col-md-3">
-                                <a href="<?= base_url('transactions/ingest') ?>" class="btn btn-primary w-100 py-3 d-flex align-items-center justify-content-center">
-                                    <i class="fa fa-layer-group fs-4 me-2"></i>
-                                    <span>Ingest</span>
                                 </a>
                             </div>
                         <?php endif; ?>
@@ -77,6 +77,7 @@
                                     <option value="TRANSFER">Transfer</option>
                                     <option value="HANDOVER">Handover</option>
                                     <option value="INGEST">Ingest</option>
+                                    <option value="RETURN">Return</option>
                                 </select>
                             </div>
                         </div>
@@ -142,7 +143,15 @@
                                             <span class="badge <?= $txClass ?>"><?= esc($tx['transaction_type']) ?></span>
                                         </td>
                                         <td><?= (int) $tx['chip_count'] ?></td>
-                                        <td><?= $tx['from_name'] ? esc($tx['from_name']) : '<span class="text-muted">—</span>' ?></td>
+                                        <td>
+                                            <?php if (!empty($tx['from_name'])): ?>
+                                                <?= esc($tx['from_name']) ?>
+                                            <?php elseif ($tx['transaction_type'] !== 'RECEIVE'): ?>
+                                                <span class="text-muted">ITN Digital</span>
+                                            <?php else: ?>
+                                                <span class="text-muted">—</span>
+                                            <?php endif; ?>
+                                        </td>
                                         <td><?php
                                             echo match($tx['to_location'] ?? null) {
                                                 'digital_unit' => '<i class="fa fa-building fa-fw text-muted"></i> ITN Digital',

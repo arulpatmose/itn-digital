@@ -336,6 +336,7 @@ $routes->group('ingest-sessions', ['filter' => 'permission:ingest_sessions.view'
     $routes->get('/', 'IngestSessions::index', ['as' => 'ingest_sessions']);
     $routes->get('(:num)', 'IngestSessions::view/$1');
     $routes->post('(:num)/ingest-chips', 'IngestSessions::ingestChips/$1', ['filter' => 'permission:transactions.ingest']);
+    $routes->post('(:num)/hand-out',     'IngestSessions::handOut/$1',     ['filter' => 'permission:transactions.handover']);
     $routes->post('(:num)/chip-status',  'IngestSessions::updateChipStatus/$1', ['filter' => 'permission:transactions.ingest']);
     $routes->post('(:num)/close',        'IngestSessions::close/$1',            ['filter' => 'permission:ingest_sessions.close']);
     $routes->post('(:num)/resume',       'IngestSessions::resume/$1',           ['filter' => 'permission:ingest_sessions.close']);

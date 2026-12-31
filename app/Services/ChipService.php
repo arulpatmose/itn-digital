@@ -21,6 +21,14 @@ class ChipService
         $chip = $this->chipModel->getWithCurrentHolder($chipId);
         if (!$chip) return null;
 
+        if (!empty($chip['active_session_id'])) {
+            return [
+                'id'   => (int) $chip['active_session_id'],
+                'name' => 'In open session: ' . $chip['active_session_title'],
+                'type' => 'ingest',
+            ];
+        }
+
         return match($chip['to_location'] ?? null) {
             'producer' => $chip['holder_id'] ? ['id' => $chip['holder_id'], 'name' => $chip['holder_name'], 'type' => 'producer'] : null,
             'digital_unit' => ['id' => null, 'name' => 'ITN Digital', 'type' => 'digital_unit'],
@@ -45,20 +53,53 @@ class ChipService
     }
 
     /**
-     * Get chip Select2 data: chip_code + type + current location.
-     * $excludeLocation:  skip chips whose to_location matches (e.g. 'library').
-     * $excludeSessionId: skip chips already in this ingest session.
+     * Plain staff-facing label for a chip's current location.
      */
-    public function getSelect2Data(?string $search = null, bool $excludeOpenSession = false, ?string $excludeLocation = null, ?int $excludeSessionId = null, ?string $onlyLocation = null): array
+    public function locationLabel(array $chip): string
     {
+        if (!empty($chip['active_session_id'])) {
+            return 'In open session: ' . $chip['active_session_title'];
+        }
+
+        return match($chip['to_location'] ?? null) {
+            'digital_unit' => 'ITN Digital',
+            'library'      => 'Library',
+            'ingest'       => 'At Ingest',
+            'producer'     => $chip['holder_name'] ? $chip['holder_name'] : 'Unassigned',
+            default        => 'Unassigned',
+        };
+    }
+
+    /**
+     * Get chip Select2 data: chip_code + type + current location.
+     *
+     * $excludeOpenSession: skip chips whose most recent transaction leaves them
+     *                      active in an open ingest session.
+     * $excludeLocation:    skip chips whose to_location matches (e.g. 'library').
+     * $excludeLocations:   skip chips whose to_location is in this list.
+     * $excludeSessionId:   skip chips already in this ingest session.
+     * $onlyLocation:       only chips whose to_location matches.
+     */
+    public function getSelect2Data(
+        ?string $search = null,
+        bool $excludeOpenSession = false,
+        ?string $excludeLocation = null,
+        ?int $excludeSessionId = null,
+        ?string $onlyLocation = null,
+        array $excludeLocations = []
+    ): array {
         $all = $this->chipModel->getAllWithCurrentHolder();
 
         if ($excludeOpenSession) {
-            $all = array_filter($all, fn($c) => ($c['ingest_session_status'] ?? null) !== 'open');
+            $all = array_filter($all, fn($c) => empty($c['active_session_id']));
         }
 
         if ($excludeLocation !== null) {
             $all = array_filter($all, fn($c) => ($c['to_location'] ?? null) !== $excludeLocation);
+        }
+
+        if (!empty($excludeLocations)) {
+            $all = array_filter($all, fn($c) => !in_array($c['to_location'] ?? null, $excludeLocations, true));
         }
 
         if ($excludeSessionId !== null) {
@@ -80,13 +121,7 @@ class ChipService
 
         return array_values(array_map(fn($c) => [
             'id'   => $c['id'],
-            'text' => "[{$c['chip_type']}] {$c['chip_code']}" . match($c['to_location'] ?? null) {
-                'digital_unit' => ' — ITN Digital',
-                'library'  => ' — Library',
-                'ingest'   => ' — At Ingest',
-                'producer' => $c['holder_name'] ? " — {$c['holder_name']}" : ' — Unassigned',
-                default    => ' — Unassigned',
-            },
+            'text' => "[{$c['chip_type']}] {$c['chip_code']} — " . $this->locationLabel($c),
         ], $all));
     }
 }

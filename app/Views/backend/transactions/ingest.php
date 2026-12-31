@@ -26,8 +26,8 @@
                                 <div class="alert alert-info d-flex gap-2 align-items-start py-2 px-3 mb-4">
                                     <i class="fa fa-circle-info mt-1"></i>
                                     <div>
-                                        Before starting, ensure all previous ingest sessions are <strong>closed</strong> and copy statuses are marked <strong>done</strong>.
-                                        Chips still in an open session will not appear in the session chip picker.
+                                        A chip can only be active in one open session at a time. Chips already active in another open session will not appear in the picker.
+                                        Chips handed out of an open session are free to be ingested again.
                                     </div>
                                 </div>
 
@@ -56,7 +56,7 @@
                                             <option value="<?= $c['id'] ?>" selected><?= esc($c['text']) ?></option>
                                         <?php endforeach; ?>
                                     </select>
-                                    <div class="form-text">Search by chip code. <span class="text-muted">All registered chips are shown.</span></div>
+                                    <div class="form-text">Search by chip code. <span class="text-muted">Chips already active in another open session are excluded.</span></div>
                                 </div>
 
 
@@ -107,7 +107,8 @@
                 delay: 250,
                 data: function(params) {
                     return {
-                        q: params.term
+                        q: params.term,
+                        exclude_open_session: 1,
                     };
                 },
                 processResults: function(data) {

@@ -5,7 +5,10 @@
 <?= $this->extend('default') ?>
 
 <?= $this->section('content') ?>
-<?php $isActive = in_array($session['status'], ['open', 'partial']); ?>
+<?php
+$isActive = in_array($session['status'], ['open', 'partial']);
+$isOpen   = $session['status'] === 'open';
+?>
 <div class="content">
     <div class="row">
         <!-- Session Info -->
@@ -57,14 +60,19 @@
                     <?php if ($progress['total'] > 0): ?>
                         <hr>
                         <div class="mb-1 d-flex justify-content-between">
-                            <small class="text-muted">Copy progress</small>
-                            <small id="progress-label"><strong><?= $progress['done'] ?></strong> / <?= $progress['total'] ?> done</small>
+                            <small class="text-muted">Copy progress (chips still in session)</small>
+                            <small id="progress-label"><strong><?= $progress['active_done'] ?></strong> / <?= $progress['active_total'] ?> done</small>
                         </div>
                         <div class="progress" style="height:8px;">
-                            <?php $pct = $progress['total'] ? round($progress['done'] / $progress['total'] * 100) : 0; ?>
+                            <?php $pct = $progress['active_total'] ? round($progress['active_done'] / $progress['active_total'] * 100) : 0; ?>
                             <div class="progress-bar bg-success" id="progress-bar" role="progressbar"
                                 style="width:<?= $pct ?>%"></div>
                         </div>
+                        <?php if ($progress['handed_out'] > 0): ?>
+                            <div class="form-text mt-2">
+                                <?= $progress['handed_out'] ?> chip(s) already handed out of this session. Their copy history is kept.
+                            </div>
+                        <?php endif; ?>
                     <?php endif; ?>
 
                     <?php if (auth()->user()->can('ingest_sessions.close')): ?>
@@ -118,31 +126,62 @@
                 </div>
             <?php endif; ?>
 
+            <?php $canHandOut = $isOpen && auth()->user()->can('transactions.handover'); ?>
             <div class="block block-rounded">
                 <div class="block-header block-header-default">
                     <h3 class="block-title">Chips in this Session</h3>
+                    <?php if ($canHandOut): ?>
+                        <div class="block-options">
+                            <button class="btn btn-sm btn-warning" id="btn-hand-out-selected">
+                                <i class="fa fa-hand-holding me-1"></i> Hand Out Selected
+                            </button>
+                        </div>
+                    <?php endif; ?>
                 </div>
                 <div class="block-content block-content-full">
                     <?php if (empty($chips)): ?>
                         <p class="text-muted py-3">No chips ingested yet.</p>
                     <?php else: ?>
+                        <?php if ($canHandOut): ?>
+                            <div class="alert alert-info py-2 px-3 mb-3 small">
+                                <i class="fa fa-circle-info me-1"></i>
+                                Select chips to hand out while the session stays open. The remaining chips stay active in the session,
+                                and the session and copy history are kept for the chips that leave.
+                            </div>
+                        <?php endif; ?>
                         <div class="table-responsive">
                             <table class="table table-striped table-vcenter w-100" id="table-session-chips">
                                 <thead>
                                     <tr>
+                                        <?php if ($canHandOut): ?>
+                                            <th class="text-center" style="width:32px;">
+                                                <input class="form-check-input" type="checkbox" id="check-all-session-chips">
+                                            </th>
+                                        <?php endif; ?>
                                         <th>#</th>
                                         <th>Chip Code</th>
                                         <th>Type</th>
                                         <th>From</th>
                                         <th>Ingested At</th>
                                         <th>By</th>
+                                        <th class="text-center">In Session</th>
                                         <th class="text-center">Copy Status</th>
                                         <th class="text-center">Action</th>
                                     </tr>
                                 </thead>
                                 <tbody>
                                     <?php foreach ($chips as $i => $chip): ?>
+                                        <?php $inSession = (int) ($chip['is_active_in_session'] ?? 0) === 1; ?>
                                         <tr id="chip-row-<?= $chip['item_id'] ?>">
+                                            <?php if ($canHandOut): ?>
+                                                <td class="text-center">
+                                                    <?php if ($inSession): ?>
+                                                        <input class="form-check-input js-hand-out-chip" type="checkbox"
+                                                            value="<?= (int) $chip['id'] ?>"
+                                                            data-code="<?= esc($chip['chip_code']) ?>">
+                                                    <?php endif; ?>
+                                                </td>
+                                            <?php endif; ?>
                                             <td class="text-muted"><?= $i + 1 ?></td>
                                             <td>
                                                 <a href="<?= base_url('chips/detail/' . $chip['id']) ?>">
@@ -164,6 +203,25 @@
                                             <td><?= $chip['from_name'] ? esc($chip['from_name']) : '<span class="text-muted">—</span>' ?></td>
                                             <td class="text-nowrap"><?= date('d M Y H:i', strtotime($chip['ingested_at'])) ?></td>
                                             <td><?= esc($chip['handler_name'] ?? '—') ?></td>
+                                            <td class="text-center">
+                                                <?php if ($inSession): ?>
+                                                    <span class="badge bg-success">Active in session</span>
+                                                <?php else: ?>
+                                                    <span class="badge bg-secondary">Handed out</span>
+                                                    <div class="small text-muted mt-1">
+                                                        <?php
+                                                        $loc = $chip['current_location'] ?? null;
+                                                        echo match ($loc) {
+                                                            'library'      => 'Library',
+                                                            'digital_unit' => 'ITN Digital',
+                                                            'producer'     => $chip['current_holder_name'] ? esc($chip['current_holder_name']) : 'Producer',
+                                                            'ingest'       => 'At Ingest',
+                                                            default        => '—',
+                                                        };
+                                                        ?>
+                                                    </div>
+                                                <?php endif; ?>
+                                            </td>
                                             <td class="text-center">
                                                 <?php if ($chip['copy_status'] === 'done'): ?>
                                                     <span class="badge bg-success">Copied</span>
@@ -201,6 +259,73 @@
         </div>
     </div>
 </div>
+
+<?php if ($canHandOut): ?>
+    <!-- Hand out selected chips (session stays open) -->
+    <div class="modal fade" id="modal-hand-out" tabindex="-1" role="dialog" aria-hidden="true">
+        <div class="modal-dialog modal-dialog-centered" role="document">
+            <div class="modal-content">
+                <div class="block block-rounded block-themed block-transparent mb-0">
+                    <div class="block-header bg-primary-dark">
+                        <h3 class="block-title">Hand Out Selected Chips</h3>
+                        <div class="block-options">
+                            <button type="button" class="btn-block-option" data-bs-dismiss="modal" aria-label="Close">
+                                <i class="fa fa-fw fa-times"></i>
+                            </button>
+                        </div>
+                    </div>
+                    <div class="block-content">
+                        <div class="mb-3">
+                            <div class="form-text text-muted mb-1">Selected chips</div>
+                            <div id="hand-out-chip-list" class="small"></div>
+                        </div>
+
+                        <div class="mb-3">
+                            <label class="form-label">Send to</label>
+                            <div class="form-check">
+                                <input class="form-check-input" type="radio" name="hand_out_destination"
+                                    id="hand-out-dest-library" value="library" checked>
+                                <label class="form-check-label" for="hand-out-dest-library">Library</label>
+                            </div>
+                            <div class="form-check">
+                                <input class="form-check-input" type="radio" name="hand_out_destination"
+                                    id="hand-out-dest-source" value="source">
+                                <label class="form-check-label" for="hand-out-dest-source">
+                                    Return to source producer
+                                </label>
+                            </div>
+                            <div class="form-text">
+                                Chips are grouped by the producer they were received from. The session stays open
+                                for the remaining chips and copy history is kept.
+                            </div>
+                        </div>
+
+                        <div class="mb-3" id="hand-out-librarian-field">
+                            <label class="form-label" for="hand-out-librarian">Librarian</label>
+                            <select class="form-select" id="hand-out-librarian">
+                                <option value="">— Select librarian —</option>
+                                <?php foreach (($librarians ?? []) as $lib): ?>
+                                    <option value="<?= (int) $lib['id'] ?>"><?= esc($lib['name']) ?></option>
+                                <?php endforeach; ?>
+                            </select>
+                        </div>
+
+                        <div class="mb-3">
+                            <label class="form-label" for="hand-out-remarks">Remarks</label>
+                            <input type="text" class="form-control" id="hand-out-remarks" placeholder="Optional">
+                        </div>
+                    </div>
+                    <div class="block-content block-content-full block-content-sm bg-body-light text-end">
+                        <button type="button" class="btn btn-sm btn-alt-secondary" data-bs-dismiss="modal">Cancel</button>
+                        <button type="button" class="btn btn-sm btn-warning" id="btn-confirm-hand-out">
+                            <i class="fa fa-hand-holding me-1"></i> Hand Out
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+<?php endif; ?>
 <?= $this->endSection() ?>
 
 <?= $this->section('other-scripts') ?>
@@ -222,17 +347,21 @@
         <?php endif; ?>
 
         if ($('#table-session-chips').length) {
+            var colOffset = <?= $canHandOut ? 1 : 0 ?>;
+            var noOrderTargets = [colOffset + 7];
+            if (colOffset) noOrderTargets.push(0);
+
             $('#table-session-chips').DataTable({
                 pagingType: 'full_numbers',
                 pageLength: 25,
                 order: [
-                    [4, 'desc']
+                    [colOffset + 4, 'desc']
                 ],
                 autoWidth: false,
                 responsive: true,
                 columnDefs: [{
                     orderable: false,
-                    targets: 7
+                    targets: noOrderTargets
                 }],
             });
         }
@@ -288,9 +417,9 @@
                     $row.find('td').eq(-2).html(badge);
                     $row.find('td:last').html(btnHtml);
 
-                    // Update progress
-                    var done = res.progress.done;
-                    var total = res.progress.total;
+                    // Update progress (chips still active in the session)
+                    var done = res.progress.active_done;
+                    var total = res.progress.active_total;
                     var pct = total ? Math.round(done / total * 100) : 0;
                     $('#progress-bar').css('width', pct + '%');
                     $('#progress-label').html('<strong>' + done + '</strong> / ' + total + ' done');
@@ -368,6 +497,120 @@
                     toast.fire({
                         icon: 'error',
                         title: 'An error occurred.'
+                    });
+                }
+            });
+        });
+
+        // ── Hand out selected chips (session stays open) ──────────────────────────
+        var handOutUrl = '<?= base_url('ingest-sessions/' . $session['id'] . '/hand-out') ?>';
+
+        $('#check-all-session-chips').on('change', function() {
+            $('.js-hand-out-chip').prop('checked', $(this).prop('checked'));
+        });
+
+        $(document).on('change', '.js-hand-out-chip', function() {
+            var total = $('.js-hand-out-chip').length;
+            var checked = $('.js-hand-out-chip:checked').length;
+            $('#check-all-session-chips').prop('checked', total > 0 && total === checked);
+        });
+
+        function selectedHandOutChips() {
+            return $('.js-hand-out-chip:checked').map(function() {
+                return $(this).val();
+            }).get();
+        }
+
+        $('#btn-hand-out-selected').on('click', function() {
+            var chipIds = selectedHandOutChips();
+            if (chipIds.length === 0) {
+                toast.fire({
+                    icon: 'warning',
+                    title: 'Select at least one chip to hand out.'
+                });
+                return;
+            }
+
+            var codes = $('.js-hand-out-chip:checked').map(function() {
+                return $(this).data('code');
+            }).get();
+            $('#hand-out-chip-list').html(codes.map(function(c) {
+                return '<span class="badge bg-alt-secondary me-1 mb-1">' + $('<div>').text(c).html() + '</span>';
+            }).join(''));
+            $('#hand-out-remarks').val('');
+            $('#hand-out-librarian').val('');
+            $('#hand-out-dest-library').prop('checked', true);
+            $('#hand-out-librarian-field').show();
+
+            new bootstrap.Modal(document.getElementById('modal-hand-out')).show();
+        });
+
+        $('input[name="hand_out_destination"]').on('change', function() {
+            var isSource = $('#hand-out-dest-source').is(':checked');
+            $('#hand-out-librarian-field').toggle(!isSource);
+        });
+
+        $('#btn-confirm-hand-out').on('click', function() {
+            var chipIds = selectedHandOutChips();
+            if (chipIds.length === 0) {
+                toast.fire({
+                    icon: 'warning',
+                    title: 'Select at least one chip to hand out.'
+                });
+                return;
+            }
+
+            var destination = $('#hand-out-dest-source').is(':checked') ? 'source' : 'library';
+            var librarianId = $('#hand-out-librarian').val();
+
+            if (destination === 'library' && !librarianId) {
+                toast.fire({
+                    icon: 'warning',
+                    title: 'Select the librarian receiving the chips.'
+                });
+                return;
+            }
+
+            var $btn = $(this).prop('disabled', true).text('Handing out…');
+
+            $.ajax({
+                url: handOutUrl,
+                type: 'POST',
+                data: {
+                    chip_ids: chipIds,
+                    destination: destination,
+                    to_librarian_id: librarianId,
+                    remarks: $('#hand-out-remarks').val(),
+                },
+                dataType: 'json',
+                success: function(res) {
+                    $btn.prop('disabled', false).html('<i class="fa fa-hand-holding me-1"></i> Hand Out');
+                    if (res.status === 'success') {
+                        bootstrap.Modal.getInstance(document.getElementById('modal-hand-out')).hide();
+                        toast.fire({
+                            icon: 'success',
+                            title: res.message
+                        });
+                        setTimeout(function() {
+                            location.reload();
+                        }, 1200);
+                    } else {
+                        Swal.fire({
+                            icon: 'error',
+                            title: 'Error',
+                            text: res.message
+                        });
+                    }
+                },
+                error: function(xhr) {
+                    $btn.prop('disabled', false).html('<i class="fa fa-hand-holding me-1"></i> Hand Out');
+                    var msg = (xhr.responseJSON && xhr.responseJSON.message) ?
+                        xhr.responseJSON.message :
+                        'Could not hand out the selected chips.';
+                    Swal.fire({
+                        icon: 'error',
+                        title: 'Error',
+                        text: msg
                     });
                 }
             });

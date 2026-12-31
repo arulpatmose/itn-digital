@@ -60,6 +60,14 @@
                                             <?php else: ?>
                                                 <span class="text-muted">—</span>
                                             <?php endif; ?>
+                                            <?php if (!empty($chip['active_session_id'])): ?>
+                                                <div class="small mt-1">
+                                                    <a href="<?= base_url('ingest-sessions/view/' . $chip['active_session_id']) ?>"
+                                                        class="badge bg-success">
+                                                        In open session: <?= esc($chip['active_session_title']) ?>
+                                                    </a>
+                                                </div>
+                                            <?php endif; ?>
                                         </td>
                                         <td>
                                             <?php
