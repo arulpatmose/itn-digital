@@ -63,7 +63,7 @@
                                             <?php if (!empty($chip['active_session_id'])): ?>
                                                 <div class="small mt-1">
                                                     <a href="<?= base_url('ingest-sessions/view/' . $chip['active_session_id']) ?>"
-                                                        class="badge bg-success">
+                                                        class="badge bg-success text-white">
                                                         In open session: <?= esc($chip['active_session_title']) ?>
                                                     </a>
                                                 </div>

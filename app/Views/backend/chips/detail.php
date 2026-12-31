@@ -57,7 +57,7 @@
                         <dd class="col-sm-8">
                             <?php if (!empty($chip['active_session_id'])): ?>
                                 <a href="<?= base_url('ingest-sessions/view/' . $chip['active_session_id']) ?>"
-                                    class="badge bg-success">
+                                    class="badge bg-success text-white">
                                     Active in open session: <?= esc($chip['active_session_title']) ?>
                                 </a>
                             <?php elseif (!empty($chip['ingest_session_title'])): ?>
