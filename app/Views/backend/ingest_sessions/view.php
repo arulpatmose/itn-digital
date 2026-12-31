@@ -147,6 +147,11 @@ $isOpen   = $session['status'] === 'open';
                                 <i class="fa fa-circle-info me-1"></i>
                                 Select chips to hand out while the session stays open. The remaining chips stay active in the session,
                                 and the session and copy history are kept for the chips that leave.
+                                <span class="d-block mt-1">
+                                    <i class="fa fa-lock me-1"></i>
+                                    Only chips marked <strong>Copied</strong> can be handed out. Chips still marked
+                                    <strong>Pending</strong> must stay in the session until their copy is completed.
+                                </span>
                             </div>
                         <?php endif; ?>
                         <div class="table-responsive">
@@ -171,14 +176,25 @@ $isOpen   = $session['status'] === 'open';
                                 </thead>
                                 <tbody>
                                     <?php foreach ($chips as $i => $chip): ?>
-                                        <?php $inSession = (int) ($chip['is_active_in_session'] ?? 0) === 1; ?>
-                                        <tr id="chip-row-<?= $chip['item_id'] ?>">
+                                        <?php
+                                        $inSession    = (int) ($chip['is_active_in_session'] ?? 0) === 1;
+                                        $isCopied     = $chip['copy_status'] === 'done';
+                                        $canHandOutIt = $inSession && $isCopied;
+                                        ?>
+                                        <tr id="chip-row-<?= $chip['item_id'] ?>"
+                                            data-chip-id="<?= (int) $chip['id'] ?>"
+                                            data-chip-code="<?= esc($chip['chip_code']) ?>">
                                             <?php if ($canHandOut): ?>
                                                 <td class="text-center">
-                                                    <?php if ($inSession): ?>
+                                                    <?php if ($canHandOutIt): ?>
                                                         <input class="form-check-input js-hand-out-chip" type="checkbox"
                                                             value="<?= (int) $chip['id'] ?>"
                                                             data-code="<?= esc($chip['chip_code']) ?>">
+                                                    <?php elseif ($inSession): ?>
+                                                        <span class="text-muted" data-bs-toggle="tooltip"
+                                                            title="Pending copy — mark it as Copied before handing out">
+                                                            <i class="fa fa-lock"></i>
+                                                        </span>
                                                     <?php endif; ?>
                                                 </td>
                                             <?php endif; ?>
@@ -223,29 +239,35 @@ $isOpen   = $session['status'] === 'open';
                                                 <?php endif; ?>
                                             </td>
                                             <td class="text-center">
-                                                <?php if ($chip['copy_status'] === 'done'): ?>
+                                                <?php if ($isCopied): ?>
                                                     <span class="badge bg-success">Copied</span>
+                                                    <?php if ($inSession): ?>
+                                                        <div class="small text-muted mt-1">Eligible to hand out</div>
+                                                    <?php endif; ?>
                                                 <?php else: ?>
                                                     <span class="badge bg-secondary">Pending</span>
+                                                    <?php if ($inSession): ?>
+                                                        <div class="small text-muted mt-1">Must stay in session</div>
+                                                    <?php endif; ?>
                                                 <?php endif; ?>
                                             </td>
                                             <td class="text-center">
-                                                <?php if ($chip['copy_status'] === 'done'): ?>
-                                                    <?php if ($isActive && auth()->user()->can('transactions.ingest')): ?>
+                                                <?php if ($isActive && $inSession && auth()->user()->can('transactions.ingest')): ?>
+                                                    <?php if ($isCopied): ?>
                                                         <button class="btn btn-sm btn-warning btn-toggle-status"
                                                             data-item="<?= $chip['item_id'] ?>" data-status="pending"
                                                             title="Mark as pending" data-bs-toggle="tooltip">
                                                             <i class="fa fa-undo"></i>
                                                         </button>
-                                                    <?php endif; ?>
-                                                <?php else: ?>
-                                                    <?php if ($isActive && auth()->user()->can('transactions.ingest')): ?>
+                                                    <?php else: ?>
                                                         <button class="btn btn-sm btn-success btn-toggle-status"
                                                             data-item="<?= $chip['item_id'] ?>" data-status="done"
                                                             title="Mark as copied" data-bs-toggle="tooltip">
                                                             <i class="fa fa-check"></i>
                                                         </button>
                                                     <?php endif; ?>
+                                                <?php elseif (!$inSession): ?>
+                                                    <span class="text-muted small">Handed out</span>
                                                 <?php endif; ?>
                                             </td>
                                         </tr>
@@ -282,19 +304,19 @@ $isOpen   = $session['status'] === 'open';
 
                         <div class="mb-3">
                             <label class="form-label">Send to</label>
-                            <div class="form-check">
+                            <div class="form-check form-check-inline">
                                 <input class="form-check-input" type="radio" name="hand_out_destination"
                                     id="hand-out-dest-library" value="library" checked>
                                 <label class="form-check-label" for="hand-out-dest-library">Library</label>
                             </div>
-                            <div class="form-check">
+                            <div class="form-check form-check-inline">
                                 <input class="form-check-input" type="radio" name="hand_out_destination"
                                     id="hand-out-dest-source" value="source">
                                 <label class="form-check-label" for="hand-out-dest-source">
-                                    Return to source producer
+                                    Original Producer
                                 </label>
                             </div>
-                            <div class="form-text">
+                            <div class="form-text mt-3">
                                 Chips are grouped by the producer they were received from. The session stays open
                                 for the remaining chips and copy history is kept.
                             </div>
@@ -329,6 +351,12 @@ $isOpen   = $session['status'] === 'open';
 <?= $this->endSection() ?>
 
 <?= $this->section('other-scripts') ?>
+<style>
+    html.dark #modal-hand-out .form-label,
+    html.dark #modal-hand-out .form-check-label {
+        color: #9299a0;
+    }
+</style>
 <script>
     $(function() {
         <?php if ($flash = session()->getFlashdata('success')): ?>
@@ -409,13 +437,32 @@ $isOpen   = $session['status'] === 'open';
 
                     // Swap badge + button
                     var badge = isDone ?
-                        '<span class="badge bg-success">Copied</span>' :
-                        '<span class="badge bg-secondary">Pending</span>';
+                        '<span class="badge bg-success">Copied</span><div class="small text-muted mt-1">Eligible to hand out</div>' :
+                        '<span class="badge bg-secondary">Pending</span><div class="small text-muted mt-1">Must stay in session</div>';
                     var btnHtml = isDone ?
                         '<button class="btn btn-sm btn-warning btn-toggle-status" data-item="' + itemId + '" data-status="pending" title="Mark as pending"><i class="fa fa-undo"></i></button>' :
                         '<button class="btn btn-sm btn-success btn-toggle-status" data-item="' + itemId + '" data-status="done" title="Mark as copied"><i class="fa fa-check"></i></button>';
                     $row.find('td').eq(-2).html(badge);
                     $row.find('td:last').html(btnHtml);
+
+                    // Keep the hand-out checkbox in step with the copy status.
+                    if (colOffset) {
+                        var chipId = $row.data('chip-id');
+                        var chipCode = $row.data('chip-code');
+                        var $cell = $row.find('td').eq(0);
+                        if (isDone) {
+                            $cell.html(
+                                '<input class="form-check-input js-hand-out-chip" type="checkbox" value="' + chipId +
+                                '" data-code="' + $('<div>').text(chipCode).html() + '">'
+                            );
+                        } else {
+                            $cell.html(
+                                '<span class="text-muted" title="Pending copy — mark it as Copied before handing out">' +
+                                '<i class="fa fa-lock"></i></span>'
+                            );
+                        }
+                        $('#check-all-session-chips').prop('checked', false);
+                    }
 
                     // Update progress (chips still active in the session)
                     var done = res.progress.active_done;
@@ -535,7 +582,7 @@ $isOpen   = $session['status'] === 'open';
                 return $(this).data('code');
             }).get();
             $('#hand-out-chip-list').html(codes.map(function(c) {
-                return '<span class="badge bg-alt-secondary me-1 mb-1">' + $('<div>').text(c).html() + '</span>';
+                return '<span class="badge bg-secondary me-1 mb-1">' + $('<div>').text(c).html() + '</span>';
             }).join(''));
             $('#hand-out-remarks').val('');
             $('#hand-out-librarian').val('');

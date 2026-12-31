@@ -273,8 +273,13 @@ class ChipModel extends Model
      * Current state for a batch of chips, keyed by chip id.
      *
      * Each row carries everything the movement rules need: current location,
-     * current holder, active open-session membership and the producer recorded
-     * as the chip's source on its most recent RECEIVE.
+     * current holder, active open-session membership, the chip's own producer
+     * history (RECEIVE / INGEST / TRANSFER) and the copy status of the chip's
+     * most recent ingest item.
+     *
+     * Source producer is resolved per chip from that chip's own history, never
+     * from a session-level value. The INGEST transaction's from_participant_id
+     * is only used as a fallback when it is set for that chip.
      */
     public function getCurrentStates(array $chipIds): array
     {
@@ -295,7 +300,18 @@ class ChipModel extends Model
                 act.id    AS active_session_id,
                 act.title AS active_session_title,
                 recv.from_participant_id AS source_producer_id,
-                sp.name                  AS source_producer_name
+                sp.name                  AS source_producer_name,
+                sp.type                  AS source_producer_type,
+                ing.from_participant_id  AS ingest_producer_id,
+                ip.name                  AS ingest_producer_name,
+                ip.type                  AS ingest_producer_type,
+                tr.to_participant_id     AS transfer_producer_id,
+                tp.name                  AS transfer_producer_name,
+                tp.type                  AS transfer_producer_type,
+                li.copy_status           AS latest_ingest_copy_status,
+                li.id                    AS latest_ingest_item_id,
+                li_ct.ingest_session_id  AS latest_ingest_session_id,
+                li_s.status              AS latest_ingest_session_status
             FROM chips c
             LEFT JOIN (
                 SELECT ti.chip_id, MAX(ct2.id) AS max_tx_id
@@ -315,11 +331,45 @@ class ChipModel extends Model
                 FROM transaction_items ti2
                 JOIN chip_transactions ct2 ON ct2.id = ti2.transaction_id
                 WHERE ct2.transaction_type = 'RECEIVE'
+                  AND ct2.from_participant_id IS NOT NULL
                   AND ti2.chip_id IN ({$idList})
                 GROUP BY ti2.chip_id
             ) latest_receive ON latest_receive.chip_id = c.id
             LEFT JOIN chip_transactions recv ON recv.id = latest_receive.max_receive_id
             LEFT JOIN participants sp ON sp.id = recv.from_participant_id
+            LEFT JOIN (
+                SELECT ti3.chip_id, MAX(ct3.id) AS max_ingest_id
+                FROM transaction_items ti3
+                JOIN chip_transactions ct3 ON ct3.id = ti3.transaction_id
+                WHERE ct3.transaction_type = 'INGEST'
+                  AND ct3.from_participant_id IS NOT NULL
+                  AND ti3.chip_id IN ({$idList})
+                GROUP BY ti3.chip_id
+            ) latest_ingest_producer ON latest_ingest_producer.chip_id = c.id
+            LEFT JOIN chip_transactions ing ON ing.id = latest_ingest_producer.max_ingest_id
+            LEFT JOIN participants ip ON ip.id = ing.from_participant_id
+            LEFT JOIN (
+                SELECT ti4.chip_id, MAX(ct4.id) AS max_transfer_id
+                FROM transaction_items ti4
+                JOIN chip_transactions ct4 ON ct4.id = ti4.transaction_id
+                WHERE ct4.transaction_type = 'TRANSFER'
+                  AND ct4.to_participant_id IS NOT NULL
+                  AND ti4.chip_id IN ({$idList})
+                GROUP BY ti4.chip_id
+            ) latest_transfer ON latest_transfer.chip_id = c.id
+            LEFT JOIN chip_transactions tr ON tr.id = latest_transfer.max_transfer_id
+            LEFT JOIN participants tp ON tp.id = tr.to_participant_id
+            LEFT JOIN (
+                SELECT ti5.chip_id, MAX(ti5.id) AS max_item_id
+                FROM transaction_items ti5
+                JOIN chip_transactions ct5 ON ct5.id = ti5.transaction_id
+                WHERE ct5.transaction_type = 'INGEST'
+                  AND ti5.chip_id IN ({$idList})
+                GROUP BY ti5.chip_id
+            ) latest_ingest_item ON latest_ingest_item.chip_id = c.id
+            LEFT JOIN transaction_items li ON li.id = latest_ingest_item.max_item_id
+            LEFT JOIN chip_transactions li_ct ON li_ct.id = li.transaction_id
+            LEFT JOIN ingest_sessions li_s ON li_s.id = li_ct.ingest_session_id
             WHERE c.id IN ({$idList})
         ")->getResultArray();
 
@@ -331,24 +381,29 @@ class ChipModel extends Model
     }
 
     /**
-     * The producer recorded as the chip's source on its most recent RECEIVE.
-     * Returns ['id', 'name'] or null when the chip was never received.
+     * The producer a chip should be returned to, resolved from the chip's own
+     * history. Priority: latest RECEIVE from a producer, then the chip's own
+     * INGEST producer association, then the producer that last held the chip
+     * (latest TRANSFER destination). Returns ['id', 'name'] or null.
      */
     public function getSourceProducer(int $chipId): ?array
     {
-        $row = $this->db->query("
-            SELECT recv.from_participant_id AS id, sp.name
-            FROM transaction_items ti
-            JOIN chip_transactions recv ON recv.id = ti.transaction_id
-            LEFT JOIN participants sp ON sp.id = recv.from_participant_id
-            WHERE ti.chip_id = ?
-              AND recv.transaction_type = 'RECEIVE'
-            ORDER BY recv.id DESC
-            LIMIT 1
-        ", [$chipId])->getRowArray();
+        $states = $this->getCurrentStates([$chipId]);
+        $state  = $states[$chipId] ?? null;
+        if (!$state) return null;
 
-        if (!$row || empty($row['id'])) return null;
+        $candidates = [
+            ['source_producer_id', 'source_producer_name', 'source_producer_type'],
+            ['ingest_producer_id', 'ingest_producer_name', 'ingest_producer_type'],
+            ['transfer_producer_id', 'transfer_producer_name', 'transfer_producer_type'],
+        ];
 
-        return ['id' => (int) $row['id'], 'name' => $row['name']];
+        foreach ($candidates as [$idKey, $nameKey, $typeKey]) {
+            if (!empty($state[$idKey]) && ($state[$typeKey] ?? null) === 'producer') {
+                return ['id' => (int) $state[$idKey], 'name' => $state[$nameKey]];
+            }
+        }
+
+        return null;
     }
 }

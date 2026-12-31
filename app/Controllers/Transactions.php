@@ -254,14 +254,21 @@ class Transactions extends BaseController
 
                 if ($destination === 'source') {
                     $validated = $this->txService->validateReturnToSource($chipIds);
-                    $groups    = [];
+                    if (!empty($validated['errors'])) {
+                        return redirect()->back()->withInput()->with('error', implode(' ', $validated['errors']));
+                    }
+                    $groups = [];
                     foreach ($validated['groups'] as $group) {
                         $groups[] = ['producer_id' => $group['producer_id'], 'chip_ids' => $group['chip_ids']];
                     }
                     $result = $this->txService->returnToSource($groups, $handledBy, $remarks);
                 } else {
                     $toLibrarianId = (int) $this->request->getPost('to_librarian_id') ?: null;
-                    $result        = $this->txService->handover($chipIds, $handledBy, $toLibrarianId, $remarks);
+                    $errors        = $this->txService->validateHandoverToLibrary($chipIds, $toLibrarianId);
+                    if (!empty($errors)) {
+                        return redirect()->back()->withInput()->with('error', implode(' ', $errors));
+                    }
+                    $result = $this->txService->handover($chipIds, $handledBy, $toLibrarianId, $remarks);
                 }
                 break;
 

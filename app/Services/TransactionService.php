@@ -232,14 +232,73 @@ class TransactionService
     }
 
     /**
+     * Resolve the producer a chip should be returned to, using the chip's own
+     * history only.
+     *
+     * Priority: the latest RECEIVE from a producer, then the chip's own INGEST
+     * producer association, then the producer that last held the chip (latest
+     * TRANSFER destination). A session-level producer is never used, so a mixed
+     * batch can never be attributed to the wrong producer.
+     *
+     * @return array{id: int, name: string}|null
+     */
+    public function resolveSourceProducer(array $state): ?array
+    {
+        $candidates = [
+            ['source_producer_id', 'source_producer_name', 'source_producer_type'],
+            ['ingest_producer_id', 'ingest_producer_name', 'ingest_producer_type'],
+            ['transfer_producer_id', 'transfer_producer_name', 'transfer_producer_type'],
+        ];
+
+        foreach ($candidates as [$idKey, $nameKey, $typeKey]) {
+            if (!empty($state[$idKey]) && ($state[$typeKey] ?? null) === 'producer') {
+                return ['id' => (int) $state[$idKey], 'name' => (string) ($state[$nameKey] ?? '')];
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * True when the chip's most recent ingest item is still pending copy.
+     *
+     * Chips with no ingest history are never treated as pending — the rule only
+     * applies to chips that actually went through an ingest session.
+     */
+    public function isPendingCopy(array $state): bool
+    {
+        $status = $state['latest_ingest_copy_status'] ?? null;
+
+        return $status !== null && $status !== 'done';
+    }
+
+    /**
+     * One staff-facing error listing the chip codes that are still pending copy
+     * and therefore cannot leave ITN Digital yet.
+     */
+    public function pendingCopyError(array $chipCodes): ?string
+    {
+        $chipCodes = array_values(array_unique(array_filter($chipCodes)));
+        if (empty($chipCodes)) {
+            return null;
+        }
+
+        $list = implode(', ', $chipCodes);
+
+        return "Chip(s) {$list} still have a pending copy status. Mark them as Copied before handing them out.";
+    }
+
+    /**
      * HANDOVER to the library — chips leaving ITN Digital.
      *
      * Chips active in an open ingest session are allowed to leave the session; the
-     * session and its copy history are preserved.
+     * session and its copy history are preserved. A chip with ingest history must
+     * have its copy completed before it can leave ITN Digital.
      */
     public function validateHandoverToLibrary(array $chipIds, ?int $toLibrarianId): array
     {
-        $errors = [];
+        $errors  = [];
+        $pending = [];
 
         if ($error = $this->participantError($toLibrarianId, 'librarian', 'receiving librarian')) {
             $errors[] = $error;
@@ -263,7 +322,16 @@ class TransactionService
 
             if ($location === null) {
                 $errors[] = "Chip {$state['chip_code']} has no recorded location yet. Receive it first.";
+                continue;
             }
+
+            if ($this->isPendingCopy($state)) {
+                $pending[] = $state['chip_code'];
+            }
+        }
+
+        if ($error = $this->pendingCopyError($pending)) {
+            $errors[] = $error;
         }
 
         return $errors;
@@ -280,8 +348,9 @@ class TransactionService
      */
     public function validateReturnToSource(array $chipIds): array
     {
-        $errors = [];
-        $groups = [];
+        $errors  = [];
+        $groups  = [];
+        $pending = [];
 
         $loaded = $this->loadStates($chipIds);
         $errors = array_merge($errors, $loaded['errors']);
@@ -304,13 +373,20 @@ class TransactionService
                 continue;
             }
 
-            $sourceId   = (int) ($state['source_producer_id'] ?? 0);
-            $sourceName = $state['source_producer_name'] ?? null;
-
-            if (!$sourceId) {
-                $errors[] = "Chip {$state['chip_code']} has no source producer recorded on a RECEIVE transaction, so it cannot be returned to its source. Hand it over to the library instead.";
+            if ($this->isPendingCopy($state)) {
+                $pending[] = $state['chip_code'];
                 continue;
             }
+
+            $source = $this->resolveSourceProducer($state);
+
+            if (!$source) {
+                $errors[] = "Chip {$state['chip_code']} has no source producer recorded in its history, so it cannot be returned to its source. Hand it over to the library instead.";
+                continue;
+            }
+
+            $sourceId   = $source['id'];
+            $sourceName = $source['name'];
 
             if (!isset($groups[$sourceId])) {
                 $groups[$sourceId] = [
@@ -323,6 +399,10 @@ class TransactionService
 
             $groups[$sourceId]['chip_ids'][]   = (int) $state['id'];
             $groups[$sourceId]['chip_codes'][] = $state['chip_code'];
+        }
+
+        if ($error = $this->pendingCopyError($pending)) {
+            $errors[] = $error;
         }
 
         return ['errors' => $errors, 'groups' => array_values($groups)];

@@ -77,15 +77,31 @@ class IngestSessions extends BaseController
         $itemId    = (int) $this->request->getPost('item_id');
         $newStatus = $this->request->getPost('status') === 'done' ? 'done' : 'pending';
 
-        // Verify the item belongs to this session
+        // Verify the item belongs to this session and that the chip is still
+        // active in it. Once a chip has been handed out its copy history is
+        // frozen, so a later status change cannot rewrite it.
         $item = $this->db->query("
-            SELECT ti.id FROM transaction_items ti
+            SELECT ti.id, ti.chip_id, ti.transaction_id,
+                   (
+                       SELECT MAX(ct2.id)
+                       FROM transaction_items ti2
+                       JOIN chip_transactions ct2 ON ct2.id = ti2.transaction_id
+                       WHERE ti2.chip_id = ti.chip_id
+                   ) AS latest_tx_id
+            FROM transaction_items ti
             JOIN chip_transactions ct ON ct.id = ti.transaction_id
             WHERE ti.id = ? AND ct.ingest_session_id = ? AND ct.transaction_type = 'INGEST'
         ", [$itemId, $sessionId])->getRowArray();
 
         if (!$item) {
             return $this->response->setStatusCode(404)->setJSON(['status' => 'error', 'message' => 'Item not found.']);
+        }
+
+        if ((int) $item['latest_tx_id'] !== (int) $item['transaction_id']) {
+            return $this->response->setStatusCode(422)->setJSON([
+                'status'  => 'error',
+                'message' => 'This chip has already been handed out of the session, so its copy status can no longer be changed.',
+            ]);
         }
 
         $this->itemModel->setCopyStatus($itemId, $newStatus, auth()->id());
@@ -167,9 +183,11 @@ class IngestSessions extends BaseController
             return $this->response->setStatusCode(422)->setJSON(['status' => 'error', 'message' => 'No chips selected.']);
         }
 
-        // Every selected chip must still be active in this session.
-        $states = $this->txService->currentStates($chipIds);
-        $errors = [];
+        // Every selected chip must still be active in this session, and any chip
+        // with ingest history must have its copy completed before it can leave.
+        $states  = $this->txService->currentStates($chipIds);
+        $errors  = [];
+        $pending = [];
         foreach ($chipIds as $chipId) {
             $state = $states[(int) $chipId] ?? null;
             if (!$state) {
@@ -178,10 +196,17 @@ class IngestSessions extends BaseController
             }
             if ((int) ($state['active_session_id'] ?? 0) !== $id) {
                 $errors[] = "Chip {$state['chip_code']} is no longer active in this session.";
+                continue;
+            }
+            if ($this->txService->isPendingCopy($state)) {
+                $pending[] = $state['chip_code'];
             }
         }
         if (!empty($errors)) {
             return $this->response->setStatusCode(422)->setJSON(['status' => 'error', 'message' => implode(' ', $errors)]);
+        }
+        if ($error = $this->txService->pendingCopyError($pending)) {
+            return $this->response->setStatusCode(422)->setJSON(['status' => 'error', 'message' => $error]);
         }
 
         $destination = $this->request->getPost('destination') === 'source' ? 'source' : 'library';
