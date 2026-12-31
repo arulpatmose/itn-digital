@@ -75,7 +75,7 @@
                         </table>
                     </div>
 
-                    <form action="<?= esc($formAction) ?>" method="POST" class="mt-4">
+                    <form action="<?= esc($formAction) ?>" method="POST" class="my-4">
                         <?= csrf_field() ?>
                         <input type="hidden" name="confirmed" value="1">
 
